@@ -1,0 +1,226 @@
+name: Convert LaMa large
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: Input size in px (512 matches the app)
+        type: string
+        default: '512'
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install packages
+        run: |
+          pip install -q torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "numpy<2" onnx==1.17.0 onnxruntime==1.20.1
+
+      - name: Get checkpoint and LaMa code
+        run: |
+          curl -fL --retry 5 -o lama_large_512px.ckpt https://huggingface.co/dreMaz/AnimeMangaInpainting/resolve/main/lama_large_512px.ckpt
+          ls -l lama_large_512px.ckpt
+          sha256sum lama_large_512px.ckpt
+          git clone --depth 1 https://github.com/advimman/lama lama_src
+
+      - name: Convert
+        run: |
+          cat > convert.py <<'LC_EOF'
+          import importlib.abc, importlib.machinery, os, re, sys, types
+          import numpy as np
+          import torch
+          import torch.nn as nn
+
+          CKPT, LAMA_DIR, OUT, RES = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+          # ---- import only LaMa's ffc.py chain, skipping package __init__ files and heavy training deps ----
+          STUB = {"kornia", "pytorch_lightning", "hydra", "omegaconf", "albumentations", "webdataset",
+                  "skimage", "scipy", "cv2", "easydict", "tqdm", "yaml", "sklearn", "pandas", "matplotlib"}
+
+          def _ga(a):
+              if a.startswith("__"):
+                  raise AttributeError(a)
+              return type(a, (), {})
+
+          class _L(importlib.abc.Loader):
+              def create_module(self, spec):
+                  m = types.ModuleType(spec.name)
+                  m.__path__ = []
+                  m.__getattr__ = _ga
+                  return m
+              def exec_module(self, m):
+                  pass
+
+          class _F(importlib.abc.MetaPathFinder):
+              def find_spec(self, name, path, target=None):
+                  if name.split(".")[0] in STUB:
+                      return importlib.machinery.ModuleSpec(name, _L(), is_package=True)
+                  return None
+
+          sys.meta_path.append(_F())  # only used when the real package is missing
+
+          def pkg(name, path):
+              m = types.ModuleType(name)
+              m.__path__ = [path]
+              sys.modules[name] = m
+
+          root = os.path.join(LAMA_DIR, "saicinpainting")
+          pkg("saicinpainting", root)
+          pkg("saicinpainting.training", os.path.join(root, "training"))
+          pkg("saicinpainting.training.modules", os.path.join(root, "training", "modules"))
+          u = types.ModuleType("saicinpainting.utils")
+          def get_shape(t):
+              if torch.is_tensor(t):
+                  return tuple(t.shape)
+              if isinstance(t, dict):
+                  return {n: get_shape(q) for n, q in t.items()}
+              if isinstance(t, (list, tuple)):
+                  return [get_shape(q) for q in t]
+              return type(t)
+          u.get_shape = get_shape
+          sys.modules["saicinpainting.utils"] = u
+
+          from saicinpainting.training.modules import ffc as F
+
+          # ---- load the checkpoint ----
+          try:
+              ck = torch.load(CKPT, map_location="cpu", weights_only=True)
+          except Exception as e:
+              print("weights_only load failed, retrying plain load:", repr(e)[:200])
+              ck = torch.load(CKPT, map_location="cpu", weights_only=False)
+          sd = ck
+          for k in ("gen_state_dict", "generator", "state_dict", "model", "params"):
+              if isinstance(sd, dict) and isinstance(sd.get(k), dict):
+                  print("using checkpoint key:", k)
+                  sd = sd[k]
+                  break
+          sd = {re.sub(r"^((module|generator|gen)\.)+", "", k): v for k, v in sd.items() if torch.is_tensor(v)}
+          sd = {k: v for k, v in sd.items() if k.startswith("model.")}
+          print("generator tensors:", len(sd))
+          idx = sorted({int(m.group(1)) for k in sd for m in [re.match(r"model\.(\d+)\.conv1\.ffc\.convl2l\.weight$", k)] if m})
+          if not idx:
+              sys.exit("Could not find residual blocks in the checkpoint. Sample keys: " + ", ".join(list(sd)[:10]))
+          nb = len(idx)
+          print("residual blocks:", nb, "indices", idx[0], "..", idx[-1])
+
+          g = F.FFCResNetGenerator(
+              4, 3, ngf=64, n_downsampling=3, n_blocks=nb, add_out_act="sigmoid",
+              init_conv_kwargs=dict(ratio_gin=0, ratio_gout=0, enable_lfu=False),
+              downsample_conv_kwargs=dict(ratio_gin=0, ratio_gout=0, enable_lfu=False),
+              resnet_conv_kwargs=dict(ratio_gin=0.75, ratio_gout=0.75, enable_lfu=False),
+          )
+          res = g.load_state_dict(sd, strict=False)
+          print("missing keys:", len(res.missing_keys), "unexpected keys:", len(res.unexpected_keys))
+          if res.missing_keys:
+              sys.exit("Missing keys (architecture mismatch): " + ", ".join(res.missing_keys[:10]))
+          if res.unexpected_keys:
+              print("unexpected (ignored):", res.unexpected_keys[:10])
+          g.eval()
+
+          class Wrap(nn.Module):
+              def __init__(self, g):
+                  super().__init__()
+                  self.g = g
+              def forward(self, image, mask):
+                  x = torch.cat([image * (1 - mask), mask], dim=1)
+                  out = self.g(x)
+                  out = mask * out + (1 - mask) * image
+                  return out * 255.0
+
+          wrap = Wrap(g).eval()
+
+          # ---- test input ----
+          torch.manual_seed(0)
+          img = torch.nn.functional.interpolate(torch.rand(1, 3, 16, 16), size=(RES, RES), mode="bilinear", align_corners=False)
+          mask = torch.zeros(1, 1, RES, RES)
+          mask[:, :, RES // 4: RES // 2, RES // 3: RES * 2 // 3] = 1
+
+          orig_forward = F.FourierUnit.forward
+          with torch.no_grad():
+              ref = wrap(img, mask)
+          print("reference run ok", tuple(ref.shape), float(ref.min()), float(ref.max()))
+
+          # ---- replace the FFT with matrix-multiplication DFTs so ONNX can export it ----
+          def dft_forward(self, x):
+              assert self.spatial_scale_factor is None and not getattr(self, "use_se", False) \
+                  and not getattr(self, "spectral_pos_encoding", False) and not getattr(self, "ffc3d", False), "unsupported FourierUnit config"
+              B, C, H, W = x.shape
+              B, C, H, W = int(B), int(C), int(H), int(W)
+              Wf = W // 2 + 1
+              dt = x.dtype
+              angW = 2 * np.pi * np.outer(np.arange(W), np.arange(Wf)) / W
+              angH = 2 * np.pi * np.outer(np.arange(H), np.arange(H)) / H
+              cW = torch.tensor(np.cos(angW), dtype=dt)
+              sW = torch.tensor(np.sin(angW), dtype=dt)
+              cH = torch.tensor(np.cos(angH), dtype=dt)
+              sH = torch.tensor(np.sin(angH), dtype=dt)
+              sc = float(1.0 / np.sqrt(H * W))
+              xr = torch.matmul(x, cW)
+              xi = -torch.matmul(x, sW)
+              yr = (torch.matmul(cH, xr) + torch.matmul(sH, xi)) * sc
+              yi = (torch.matmul(cH, xi) - torch.matmul(sH, xr)) * sc
+              f = torch.stack((yr, yi), dim=2).reshape(B, C * 2, H, Wf)
+              f = self.conv_layer(f)
+              f = self.relu(self.bn(f))
+              f = f.reshape(B, -1, 2, H, Wf)
+              zr, zi = f[:, :, 0], f[:, :, 1]
+              ar = torch.matmul(cH, zr) - torch.matmul(sH, zi)
+              ai = torch.matmul(cH, zi) + torch.matmul(sH, zr)
+              wk = np.full(Wf, 2.0)
+              wk[0] = 1.0
+              if W % 2 == 0:
+                  wk[-1] = 1.0
+              cI = torch.tensor(np.cos(angW.T) * wk[:, None], dtype=dt)
+              sI = torch.tensor(np.sin(angW.T) * wk[:, None], dtype=dt)
+              return (torch.matmul(ar, cI) - torch.matmul(ai, sI)) * sc
+
+          F.FourierUnit.forward = dft_forward
+          with torch.no_grad():
+              chk = wrap(img, mask)
+          d = float((chk - ref).abs().max())
+          print("matmul-DFT vs torch.fft, max diff (0-255 scale): %.5f" % d)
+          if d > 1.0:
+              sys.exit("matmul-DFT does not match torch.fft (diff too large)")
+
+          # ---- export ----
+          with torch.no_grad():
+              torch.onnx.export(
+                  wrap, (img, mask), OUT, input_names=["image", "mask"], output_names=["output"],
+                  opset_version=17, do_constant_folding=True,
+              )
+          print("exported", OUT, os.path.getsize(OUT) // (1 << 20), "MB")
+
+          # ---- verify the ONNX file ----
+          import onnx
+          import onnxruntime as ort
+          onnx.checker.check_model(OUT)
+          s = ort.InferenceSession(OUT, providers=["CPUExecutionProvider"])
+          for i in s.get_inputs():
+              print("input", i.name, i.shape, i.type)
+          for o in s.get_outputs():
+              print("output", o.name, o.shape, o.type)
+          o = s.run(None, {"image": img.numpy(), "mask": mask.numpy()})[0]
+          d2 = float(np.abs(o - ref.numpy()).max())
+          print("onnx vs pytorch, max diff (0-255 scale): %.4f" % d2)
+          if d2 > 3.0:
+              sys.exit("ONNX output differs too much from PyTorch")
+          print("OK")
+          LC_EOF
+          mkdir -p out
+          python3 convert.py lama_large_512px.ckpt lama_src out/lama_large_512px.onnx "${{ inputs.resolution }}" 2>&1 | tee out/convert_log.txt
+          sha256sum out/lama_large_512px.onnx | tee -a out/convert_log.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lama_large_512px_onnx
+          path: out
+          retention-days: 14
+          compression-level: 0
+
