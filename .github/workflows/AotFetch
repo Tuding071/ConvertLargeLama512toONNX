@@ -1,0 +1,152 @@
+name: AOT fetch
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: Square size to fix the input to (px)
+        type: string
+        default: '512'
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install packages
+        run: pip install -q "numpy<2" onnx==1.17.0 onnxruntime==1.20.1 huggingface_hub
+
+      - name: Download, inspect, fix size
+        run: |
+          cat > aot.py <<'AOT_EOF'
+          import os, shutil, sys
+          import numpy as np
+          import onnx
+          import onnxruntime as ort
+          from onnx.tools import update_model_dims
+          from huggingface_hub import list_repo_files, hf_hub_download
+
+          RES = int(sys.argv[1])
+          REPO = "lemondouble/lemon-manga-translator"
+          files = list_repo_files(REPO)
+          print("repo files:")
+          for f in files:
+              print("  ", f)
+          cands = [f for f in files if f.lower().endswith(".onnx") and "aot" in f.lower()]
+          if not cands:
+              sys.exit("No AOT .onnx found, see the file list above")
+          os.makedirs("out", exist_ok=True)
+
+          DT = {"tensor(float)": np.float32, "tensor(float16)": np.float16, "tensor(uint8)": np.uint8}
+
+          def dims_of(shape, fill):
+              out = []
+              for i, d in enumerate(shape):
+                  if isinstance(d, int):
+                      out.append(d)
+                  else:
+                      out.append(1 if i == 0 else fill)
+              return out
+
+          def make_feeds(sess, res):
+              feeds = {}
+              rng = np.random.default_rng(0)
+              base = None
+              for i in sess.get_inputs():
+                  shp = dims_of(i.shape, res)
+                  dt = DT.get(i.type, np.float32)
+                  is_mask = ("mask" in i.name.lower()) or (len(shp) == 4 and shp[1] == 1)
+                  if len(shp) == 4 and is_mask:
+                      m = np.zeros(shp, dtype=np.float32)
+                      m[:, :, res // 4: res // 2, res // 3: res * 2 // 3] = 1.0
+                      feeds[i.name] = m.astype(dt)
+                  else:
+                      a = rng.uniform(-1, 1, size=shp).astype(np.float32)
+                      feeds[i.name] = a.astype(dt)
+              return feeds
+
+          def describe(sess):
+              for i in sess.get_inputs():
+                  print("  input ", i.name, i.shape, i.type)
+              for o in sess.get_outputs():
+                  print("  output", o.name, o.shape, o.type)
+
+          for f in cands:
+              name = os.path.basename(f)
+              p = hf_hub_download(REPO, f)
+              dst = os.path.join("out", name)
+              shutil.copy(p, dst)
+              print("\n=== ", name, os.path.getsize(dst) / 1048576, "MB")
+              onnx.checker.check_model(dst)
+              s = ort.InferenceSession(dst, providers=["CPUExecutionProvider"])
+              describe(s)
+              ref = None
+              try:
+                  feeds = make_feeds(s, RES)
+                  ref = s.run(None, feeds)
+                  for r in ref:
+                      print("  smoke run ok", r.shape, r.dtype, float(r.min()), float(r.max()))
+              except Exception as e:
+                  print("  smoke run failed:", repr(e)[:300])
+
+              # try to fix every dynamic dim to a static RES x RES shape
+              try:
+                  m = onnx.load(dst)
+                  init = {x.name for x in m.graph.initializer}
+
+                  def shp(v):
+                      out = []
+                      for d in v.type.tensor_type.shape.dim:
+                          out.append(d.dim_value if d.dim_value > 0 else None)
+                      return out
+
+                  def fixed(v):
+                      out = []
+                      for i, d in enumerate(shp(v)):
+                          out.append(d if d else (1 if i == 0 else RES))
+                      return out
+
+                  din = {v.name: fixed(v) for v in m.graph.input if v.name not in init}
+                  dout = {v.name: fixed(v) for v in m.graph.output}
+                  m2 = update_model_dims.update_inputs_outputs_dims(m, din, dout)
+                  fp = os.path.join("out", name.replace(".onnx", "") + "_static%d.onnx" % RES)
+                  onnx.save(m2, fp)
+                  onnx.checker.check_model(fp)
+                  s2 = ort.InferenceSession(fp, providers=["CPUExecutionProvider"])
+                  print("static version:")
+                  describe(s2)
+                  r2 = s2.run(None, make_feeds(s2, RES))
+                  print("  static run ok", r2[0].shape, float(r2[0].min()), float(r2[0].max()))
+                  if ref is not None and ref[0].shape == r2[0].shape:
+                      print("  max diff vs dynamic: %.5f" % float(np.abs(ref[0].astype(np.float32) - r2[0].astype(np.float32)).max()))
+              except Exception as e:
+                  print("  static version failed:", repr(e)[:300])
+                  if os.path.exists(fp if 'fp' in dir() else ""):
+                      os.remove(fp)
+          AOT_EOF
+          python3 aot.py "${{ inputs.resolution }}" 2>&1 | tee out/aot_log.txt
+          ls -l out
+
+      - name: Publish plain .onnx files as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "aot-run${{ github.run_number }}" out/*.onnx out/aot_log.txt \
+            --title "AOT run ${{ github.run_number }}" \
+            --notes "AOT inpainting ONNX files and inspection log" \
+            --repo "${{ github.repository }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aot_onnx
+          path: out
+          retention-days: 14
+          compression-level: 0
